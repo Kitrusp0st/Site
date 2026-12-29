@@ -1,3 +1,4 @@
+import {fetchUwu} from "../uwu-catalog.js";
 // Standalone Blyady server: Cloudflare Workers + D1, no ChatGPT identity dependency.
 // ADMIN_SETUP_KEY and AUTH_PEPPER are secret runtime bindings, never stored in Git.
 const demos=new Set(["pop","click","impact","laser","whoosh","spark","ping","spring","zap","knock","glitch","drop"]);
@@ -65,11 +66,23 @@ async function act(req,db,u){
  else if(a==="import"){const p=d.payload;if(!d.rights||!p||typeof p!=="object")return err("Подтвердите права на импорт");const mapped=new Map();for(const l of (Array.isArray(p.links)?p.links:[]).slice(0,50)){const link=url(l?.url),title=clean(l?.title);if(!link||!title)continue;const id=crypto.randomUUID();await q(db,"INSERT INTO sounds (id,user_id,title,category,kind,url,mime,size,created) VALUES (?,?,?,?,?,?,?,?,?)",id,u.id,title,cat(l.category),"link",link,"",0,Date.now()).run();if(typeof l.id==="string")mapped.set(l.id,id)}const resolved=x=>mapped.get(x)||clean(x,150);for(const s of (Array.isArray(p.favorites)?p.favorites:[]).slice(0,100)){const id=resolved(s);if(await known(db,id))await q(db,"INSERT OR IGNORE INTO favorites VALUES (?,?)",u.id,id).run()}const count=(await q(db,"SELECT COUNT(*) n FROM playlists WHERE user_id=?",u.id).first()).n;for(const l of (Array.isArray(p.playlists)?p.playlists:[]).slice(0,Math.max(0,Math.min(10,(u.until>Date.now()?100:3)-count)))){const title=clean(l?.title);if(!title)continue;const id=crypto.randomUUID();await q(db,"INSERT INTO playlists VALUES (?,?,?,?)",id,u.id,title,Date.now()).run();for(const s of (Array.isArray(l.items)?l.items:[]).slice(0,100)){const sid=resolved(s);if(await known(db,sid))await q(db,"INSERT OR IGNORE INTO entries VALUES (?,?)",id,sid).run()}}const name=clean(p.profile?.name,60);if(name)await q(db,"UPDATE users SET name=? WHERE id=?",name,u.id).run()}
  else return err("Неизвестное действие");return json({ok:true})
 }
+async function uwupad(env,req){
+ if(!env.UWUPAD_API_KEY)return err("Серверный ключ 0pad не настроен. Можно подключить собственный ключ в браузере.",503);
+ const db=env.DB;
+ const cached=await q(db,"SELECT payload,fetched FROM external_cache WHERE key=?","uwupad").first();
+ if(cached&&Date.now()-cached.fetched<120000){try{return json({records:JSON.parse(cached.payload)})}catch{}}
+ if(await limited(req,db,"uwupad-api",12))return err("Слишком много запросов каталога. Повторите позже.",429);
+ // One shared lease keeps concurrent requests within the upstream free quota.
+ const lease=await q(db,"INSERT INTO limits(key,slot,attempts) VALUES (?,?,1) ON CONFLICT(key) DO UPDATE SET slot=excluded.slot,attempts=1 WHERE slot<=? RETURNING slot","uwupad-shared-lease",Date.now(),Date.now()-3000).first();
+ if(!lease){if(cached){try{return json({records:JSON.parse(cached.payload),stale:true})}catch{}}return err("Каталог загружается. Повторите через несколько секунд.",429)}
+ try{const rows=await fetchUwu(env.UWUPAD_API_KEY,AbortSignal.timeout(12000));await q(db,"INSERT INTO external_cache VALUES (?,?,?) ON CONFLICT(key) DO UPDATE SET payload=excluded.payload,fetched=excluded.fetched","uwupad",JSON.stringify(rows),Date.now()).run();return json({records:rows})}
+ catch(e){if(cached){try{return json({records:JSON.parse(cached.payload),stale:true})}catch{}}return err("Не удалось получить каталог 0pad. Проверьте ключ и доступность API.",502)}
+}
 export default{async fetch(req,env){
  const u=new URL(req.url),path=u.pathname;if(!path.startsWith("/api/"))return env.ASSETS.fetch(req);
  try{
  if(!env.DB)return err("База данных не настроена",503);const db=env.DB;
- if(req.method==="GET"){if(path==="/api/state")return await state(req,db);if(path.startsWith("/api/audio/"))return await audio(req,db,path.split("/").pop());return err("Не найдено",404)}
+ if(req.method==="GET"){if(path==="/api/state")return await state(req,db);if(path==="/api/uwupad")return await uwupad(env,req);if(path.startsWith("/api/audio/"))return await audio(req,db,path.split("/").pop());return err("Не найдено",404)}
  if(req.method!=="POST"||!sameOrigin(req))return err("Недопустимый запрос",403);
  if(Number(req.headers.get("content-length")||0)>11*1024*1024)return err("Запрос слишком большой",413);
  if(path==="/api/login"||path==="/api/register")return await auth(req,env,path.split("/").pop());
